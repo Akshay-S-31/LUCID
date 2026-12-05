@@ -262,7 +262,7 @@ def main():
 
         ret = retention_curve(name)
         if ret is not None:
-            print(f'    mean data_retention (last 20 logs): {ret:.4f}')
+            print(f'    mean data_retention (cumulative): {ret:.4f}')
 
         ckpt = newest_checkpoint(name)
         if ckpt and not args.no_eval:
