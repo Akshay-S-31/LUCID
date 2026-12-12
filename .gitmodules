@@ -1,0 +1,3 @@
+[submodule "third_party/HazeFlow"]
+	path = third_party/HazeFlow
+	url = https://github.com/cloor/HazeFlow.git
