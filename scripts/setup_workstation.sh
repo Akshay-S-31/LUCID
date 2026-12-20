@@ -58,7 +58,7 @@ fi
 "$PY" -c "import torch; assert torch.cuda.is_available(); print('torch', torch.__version__, 'on', torch.cuda.get_device_name(0))" \
   || die "PyTorch cannot use the GPU; the driver may be older than 525"
 echo "$PY" > experiments/python_path
-git submodule update --init third_party/HazeFlow || die "HazeFlow could not be cloned"
+git submodule update --init third_party/HazeFlow third_party/PRISM || die "HazeFlow or PRISM could not be cloned"
 
 say "3/6 DA-CLIP weights"
 good() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]; }

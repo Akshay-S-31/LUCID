@@ -1,3 +1,6 @@
 [submodule "third_party/HazeFlow"]
 	path = third_party/HazeFlow
 	url = https://github.com/cloor/HazeFlow.git
+[submodule "third_party/PRISM"]
+	path = third_party/PRISM
+	url = https://github.com/cnyvfang/PRISM.git

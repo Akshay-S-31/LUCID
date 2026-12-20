@@ -1,5 +1,7 @@
 """Run the LUCID v2 ablation end to end: setup, checks, timing, training, evaluation.
 
+The same four runs are done on PRISM's generator first, then on CORUN.
+
 Started by scripts/start_ablation.sh. Safe to start again at any point: finished
 runs are skipped and an interrupted run resumes from its last checkpoint.
 
@@ -7,6 +9,7 @@ Creating experiments/ablation_v2/PAUSE (scripts/pause_ablation.sh), or reaching
 the --hours limit, saves at the current iteration and frees the GPU.
 """
 import argparse
+import csv
 import datetime
 import fcntl
 import glob
@@ -17,9 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
-import zipfile
 
 import yaml
 
@@ -28,8 +29,12 @@ os.chdir(ROOT)
 OUT = 'experiments/ablation_v2'
 PAUSE = osp.join(ROOT, OUT, 'PAUSE')
 DEADLINE = None
-WEIGHTS = 'pretrained_weights/hazeflow'
-CKPT_ID = '1m8OVRi-3m7-u0bGWFS5W2ZpZM06XyLJd'
+PLATFORMS = ('prism', 'corun')
+# Official checkpoints, from the README of each repository.
+PRISM = 'pretrained_weights/prism'
+PRISM_IDS = {'s1': '1YU09dIpD6AWsI6r8uRn8Tdi_HZeQm6ya', 's2': '1s_233VtaVAK6spduHL1uDDdapYlauWQd'}
+HAZEFLOW = 'pretrained_weights/hazeflow'
+HAZEFLOW_ID = '1m8OVRi-3m7-u0bGWFS5W2ZpZM06XyLJd'
 MAX_HOURS_PER_RUN = 20.0
 LENGTHS = (10000, 5000)
 
@@ -93,33 +98,59 @@ def stop(msg):
 
 
 # ---------------------------------------------------------------- setup
-def fetch_hazeflow():
-    """Download, unpack and convert the official checkpoints. True if usable."""
-    raw = f'{WEIGHTS}/raw'
-    if osp.isfile(f'{WEIGHTS}/pretrained.pth'):
+ONLINE = dict(ENV, HF_HUB_OFFLINE='False')
+
+
+def download(drive_id, path):
+    """Fetch one Google Drive file. An interrupted download never looks finished."""
+    if osp.isfile(path):
         return True
-    os.makedirs(raw, exist_ok=True)
-    if not any(not f.endswith('.part') for _, _, files in os.walk(raw) for f in files):
-        say('downloading the HazeFlow checkpoints')
-        if run([sys.executable, '-m', 'gdown', CKPT_ID, '-O', f'{raw}/'], 'setup.log', dict(ENV, HF_HUB_OFFLINE='False')):
-            say('download failed:\n' + tail('setup.log', 5))
-            return False
-    for path in glob.glob(f'{raw}/*'):
-        if osp.isfile(path) and tarfile.is_tarfile(path):
-            os.makedirs(f'{raw}/unpacked', exist_ok=True)
-            run(['tar', '-xf', path, '-C', f'{raw}/unpacked'], 'setup.log')
-        elif path.endswith('.zip') and zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as z:
-                z.extractall(f'{raw}/unpacked')
-    code = run([sys.executable, 'scripts/data/convert_hazeflow_ckpt.py', '--src', raw, '--dst', WEIGHTS], 'setup.log')
-    say('checkpoint conversion:\n' + tail('setup.log', 8))
+    os.makedirs(osp.dirname(path), exist_ok=True)
+    say(f'downloading {osp.basename(path)}')
+    code = run([sys.executable, '-m', 'gdown', drive_id, '-O', path + '.part'], 'setup.log', ONLINE)
+    if code or not osp.isfile(path + '.part'):
+        say('download failed:\n' + tail('setup.log', 5))
+        return False
+    os.replace(path + '.part', path)
+    return True
+
+
+def prepare_prism():
+    """Download, convert and check PRISM's two official checkpoints."""
+    for stage, drive_id in PRISM_IDS.items():
+        raw, out = f'{PRISM}/raw/PRISM_{stage.upper()}.pth', f'{PRISM}/{stage}.pth'
+        if osp.isfile(out):
+            continue
+        ok = download(drive_id, raw) and not run(
+            [sys.executable, 'scripts/data/convert_prism_ckpt.py', '--src', raw, '--dst', out], 'setup.log')
+        if not ok:
+            say(f'PRISM {stage} is not usable:\n' + tail('setup.log', 8))
+            if stage == 's1':
+                return False
+    code = run([sys.executable, 'scripts/checks/check_prism.py', '--raw', f'{PRISM}/raw/PRISM_S1.pth',
+                '--converted', f'{PRISM}/s1.pth'], 'check_prism.log')
+    say('PRISM check:\n' + tail('check_prism.log', 5))
     return code == 0
 
 
-def raw_pretrained():
-    hits = [p for p in glob.glob(f'{WEIGHTS}/raw/**/*', recursive=True)
-            if osp.isfile(p) and 'pretrain' in osp.basename(p).lower() and p.endswith(('.pth', '.pt', '.ckpt'))]
-    return hits[0] if hits else None
+def prepare_references():
+    """Files that only the comparison rows need. A failure here never stops a run."""
+    if not osp.isfile(f'{HAZEFLOW}/published.pth') and download(HAZEFLOW_ID, f'{HAZEFLOW}/raw/hazeflow.pth'):
+        run([sys.executable, 'scripts/data/convert_hazeflow_ckpt.py', '--src', f'{HAZEFLOW}/raw', '--dst', HAZEFLOW],
+            'setup.log')
+
+
+def prepare_metrics():
+    """Cache the weights of the metrics the PRISM paper reports. True if available."""
+    if osp.exists(f'{OUT}/metrics_ready'):
+        return True
+    code = run([sys.executable, '-c', 'import sys; sys.path.insert(0, "scripts/eval"); import pyiqa, eval_v2; '
+                '[pyiqa.create_metric(n, device="cpu", **o) for n, o in eval_v2.PAPER.values()]'], 'setup.log', ONLINE)
+    if code:
+        say('the extra metrics could not be downloaded:\n' + tail('setup.log', 8))
+        return False
+    open(f'{OUT}/metrics_ready', 'w').close()
+    return True
 
 
 # ------------------------------------------------------------- training
@@ -209,37 +240,68 @@ def evaluate(kind, weights, name):
         open(done, 'w').close()
 
 
-def decide():
-    """Pick the platform and run length once, and remember the choice."""
-    path = f'{OUT}/decision.json'
-    if osp.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    for platform in ('hazeflow', 'corun'):
-        if platform == 'hazeflow':
-            if not fetch_hazeflow():
-                say('no HazeFlow pre-Reflow checkpoint, moving to CORUN')
-                continue
-            raw = raw_pretrained()
-            if raw is None or run([sys.executable, 'scripts/checks/check_hazeflow.py', '--raw', raw,
-                                   '--converted', f'{WEIGHTS}/pretrained.pth'], 'check_hazeflow.log'):
-                say('HazeFlow check failed, moving to CORUN:\n' + (tail('check_hazeflow.log') if raw else 'no raw file'))
-                continue
-            say('HazeFlow check:\n' + tail('check_hazeflow.log', 3))
-        speed, good = preflight(platform)
-        if speed is None:
-            say(f'{platform}: the LUCID v1 short run failed')
+def compare_with_paper():
+    """Our scores for the published PRISM model next to the paper's (RTTS, native size)."""
+    paper = {'musiq': 70.02, 'paq2piq': 74.05, 'clipiqa': 0.456, 'nima_vgg': 5.347}
+    if not osp.exists('results/ablation_v2.csv'):
+        return
+    with open('results/ablation_v2.csv', newline='') as f:
+        rows = [r for r in csv.DictReader(f) if (r['run'], r['dataset'], r['size']) == ('prism_published', 'rtts', 'native')]
+    if rows:
+        say('published PRISM on RTTS, ours (paper): '
+            + ', '.join(f'{k} {rows[0].get(k) or "missing"} ({v})' for k, v in paper.items()))
+
+
+def decide(platform):
+    """Check a generator and pick its run length once. None if it cannot be used."""
+    path = f'{OUT}/decision_{platform}.json'
+    for saved in (path, f'{OUT}/decision.json'):  # the second is from the CORUN-only version
+        if osp.exists(saved):
+            with open(saved) as f:
+                choice = json.load(f)
+            if choice['platform'] == platform:
+                return choice
+    if platform == 'prism' and not prepare_prism():
+        return None
+    speed, good = preflight(platform)
+    if speed is None:
+        say(f'{platform}: the LUCID v1 short run failed')
+        return None
+    fits = [n for n in LENGTHS if n * speed / 3600 <= MAX_HOURS_PER_RUN]
+    say(f'{platform}: {speed:.2f} s/iteration = {speed * 10000 / 3600:.1f} h per 10k')
+    choice = dict(platform=platform, iters=fits[0] if fits else LENGTHS[-1], speed=speed, runs=good)
+    with open(path, 'w') as f:
+        json.dump(choice, f, indent=2)
+    return choice
+
+
+def ablation(platform, choice):
+    """Train and evaluate the four runs on one generator."""
+    iters = choice['iters']
+    hours = iters * choice['speed'] / 3600
+    say(f'PLAN: {len(choice["runs"])} runs of {iters} iterations on {platform}, about {hours:.1f} h each')
+    for name, flags in RUNS:
+        if name not in choice['runs']:
+            say(f'SKIPPED {name}: its short run failed')
             continue
-        fits = [n for n in LENGTHS if n * speed / 3600 <= MAX_HOURS_PER_RUN]
-        say(f'{platform}: {speed:.2f} s/iteration = {speed * 10000 / 3600:.1f} h per 10k')
-        if not fits and platform == 'hazeflow':
-            say('HazeFlow is too slow for the time available, moving to CORUN')
+        exp, log = f'v2_{platform}_{name}', f'train_{platform}_{name}.log'
+        final = f'experiments/{exp}/models/net_g_latest.pth'
+        config = write_config(platform, exp, flags, iters)
+        for attempt in range(1, 6):
+            if osp.isfile(final):
+                break
+            say(f'training {exp} (attempt {attempt})')
+            if train(config, log):
+                say(f'{exp} stopped early:\n' + tail(log))
+                time.sleep(30)
+        if not osp.isfile(final):
+            say(f'FAILED {exp} after 5 attempts')
             continue
-        choice = dict(platform=platform, iters=fits[0] if fits else LENGTHS[-1], speed=speed, runs=good)
-        with open(path, 'w') as f:
-            json.dump(choice, f, indent=2)
-        return choice
-    stop('neither generator passed its short run')
+        if not osp.exists(f'{OUT}/finished_{exp}'):
+            say(f'finished {exp}: {summary(log)}')
+            prune(exp)
+            open(f'{OUT}/finished_{exp}', 'w').close()
+        evaluate(platform, final, exp)
 
 
 def main():
@@ -260,7 +322,7 @@ def main():
         DEADLINE = time.time() + args.hours * 3600
     say('=== started ===' + (f' (pausing by itself after {args.hours:g} h)' if args.hours else ''))
     missing = [p for p in ('CORUN+.pth', 'daclip_ViT-B-32.pt', 'Datasets/RIDCP/rgb_500', 'Datasets/RIDCP/depth_500',
-                           'Datasets/URHI', 'third_party/HazeFlow/models/hazeflow.py') if not osp.exists(p)]
+                           'Datasets/URHI', 'third_party/PRISM/prism/archs/psar_arch.py') if not osp.exists(p)]
     if missing:
         stop(f'missing: {missing}')
     free = shutil.disk_usage('.').free / 1e9
@@ -273,39 +335,25 @@ def main():
         if run([sys.executable, 'scripts/data/make_v2_sets.py'], 'setup.log'):
             stop('could not build the validation set:\n' + tail('setup.log'))
 
-    choice = decide()
-    platform, iters = choice['platform'], choice['iters']
-    hours = iters * choice['speed'] / 3600
-    say(f'PLAN: {len(choice["runs"])} runs of {iters} iterations on {platform}, about {hours:.1f} h each')
-
-    for name, flags in RUNS:
-        if name not in choice['runs']:
-            say(f'SKIPPED {name}: its short run failed')
+    prepare_metrics()
+    usable = []
+    for platform in PLATFORMS:
+        choice = decide(platform)
+        if choice is None:
+            say(f'{platform} is not usable, moving on')
             continue
-        exp, log = f'v2_{platform}_{name}', f'train_{platform}_{name}.log'
-        final = f'experiments/{exp}/models/net_g_latest.pth'
-        config = write_config(platform, exp, flags, iters)
-        for attempt in range(1, 6):
-            if osp.isfile(final):
-                break
-            say(f'training {exp} (attempt {attempt})')
-            if train(config, log):
-                say(f'{exp} stopped early:\n' + tail(log))
-                time.sleep(30)
-        if not osp.isfile(final):
-            say(f'FAILED {exp} after 5 attempts')
-            continue
-        say(f'finished {exp}: {summary(log)}')
-        prune(exp)
-        evaluate(platform, final, exp)
-
-    for name, _ in RUNS:  # anything postponed above
-        exp = f'v2_{platform}_{name}'
-        evaluate(platform, f'experiments/{exp}/models/net_g_latest.pth', exp)
+        usable.append(platform)
+        ablation(platform, choice)
+        if platform == 'prism':  # the starting point, and PRISM's own adaptation to real haze
+            evaluate('prism', f'{PRISM}/s1.pth', 'prism_s1')
+            evaluate('prism', f'{PRISM}/s2.pth', 'prism_published')
+            compare_with_paper()
+    if not usable:
+        stop('no generator passed its short runs')
 
     # Reference rows under the same evaluation. No training involved.
-    evaluate('hazeflow', f'{WEIGHTS}/pretrained.pth', 'hazeflow_pretrained')
-    evaluate('hazeflow', f'{WEIGHTS}/published.pth', 'hazeflow_published')
+    prepare_references()
+    evaluate('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
     evaluate('corun', 'CORUN+.pth', 'corun_plus')
     if not glob.glob(f'{OUT}/evaluated_*'):
         stop('training is finished but nothing was evaluated; copy the test sets and start again')

@@ -1,4 +1,4 @@
-"""Build and load either generator without the full training package."""
+"""Build and load any of the generators without the full training package."""
 import os.path as osp
 import sys
 import types
@@ -26,6 +26,12 @@ def build_hazeflow(mc_dropout_p=0.15):
     return HazeFlowWrapper(mc_dropout_p=mc_dropout_p)
 
 
+def build_prism():
+    _light_packages()
+    from corun_colabator.archs.prism_wrapper_arch import PrismWrapper
+    return PrismWrapper()
+
+
 def build_corun():
     _light_packages()
     from corun_colabator.archs.corun_arch import CORUN
@@ -34,7 +40,7 @@ def build_corun():
 
 def load_generator(kind, weights, device):
     """Strictly load `params_ema` into an eval-mode generator."""
-    net = build_hazeflow() if kind == 'hazeflow' else build_corun()
+    net = {'hazeflow': build_hazeflow, 'prism': build_prism, 'corun': build_corun}[kind]()
     ckpt = torch.load(weights, map_location='cpu', weights_only=True)
     net.load_state_dict(ckpt['params_ema'], strict=True)
     if kind == 'hazeflow':

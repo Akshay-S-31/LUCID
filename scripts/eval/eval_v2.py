@@ -1,8 +1,9 @@
-"""Evaluate a CORUN or HazeFlow checkpoint on every available test set.
+"""Evaluate a PRISM, CORUN or HazeFlow checkpoint on every available test set.
 
 Inputs are RGB, as in training. `--sizes 256` uses the pipeline behind the
 recorded SOTS-Indoor and RTTS values in results/experiments.csv; size 0 is
-native resolution. Nothing is written except one CSV row per set and size.
+native resolution, where RTTS also gets the metrics of the PRISM paper. Nothing
+is written except one CSV row per set and size.
 
     python scripts/eval/eval_v2.py --kind hazeflow --weights <net_g.pth> --run lucid_v1
 """
@@ -28,12 +29,32 @@ SETS = {
     'nhhaze': ('Datasets/nhhaze/hazy', 'Datasets/nhhaze/gt', PAIRED),
     'rtts': ('Datasets/RTTS/RTTS/JPEGImages', None, BLIND),
 }
-COLUMNS = ['run', 'generator', 'weights', 'dataset', 'size', 'n', 'psnr', 'ssim', 'lpips', 'brisque', 'nima', 'warnings']
+# Reported by the PRISM paper on RTTS at native size. NIMA is its VGG16-AVA variant.
+PAPER = {'nima_vgg': ('nima', dict(base_model_name='vgg16', train_dataset='ava', num_classes=10)),
+         'musiq': ('musiq', {}), 'paq2piq': ('paq2piq', {}), 'clipiqa': ('clipiqa', {})}
+COLUMNS = ['run', 'generator', 'weights', 'dataset', 'size', 'n', 'psnr', 'ssim', 'lpips', 'brisque', 'nima',
+           *PAPER, 'warnings']
+
+
+def read_rows(path):
+    """Existing rows, with the file brought up to the current columns."""
+    if not osp.exists(path):
+        return []
+    with open(path, newline='') as f:
+        reader = csv.DictReader(f)
+        rows, old = list(reader), reader.fieldnames
+    if old != COLUMNS:
+        with open(path + '.tmp', 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=COLUMNS, restval='', extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(path + '.tmp', path)
+    return rows
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--kind', choices=['corun', 'hazeflow'], required=True)
+    ap.add_argument('--kind', choices=['prism', 'corun', 'hazeflow'], required=True)
     ap.add_argument('--weights', required=True)
     ap.add_argument('--run', required=True)
     ap.add_argument('--sizes', default='256,0')
@@ -45,20 +66,21 @@ def main():
     import pyiqa
     device = torch.device('cuda')
     net = load_generator(args.kind, args.weights, device)
+    if args.kind != 'corun':  # the wrappers apply each model's official padding
+        stream.pad_to = lambda t, factor=8: (t, *t.shape[-2:])
     metrics = {}
 
     def metric(name):
         if name not in metrics:
-            m = pyiqa.create_metric(name, device=device)
+            base, options = PAPER.get(name, (name, {}))
+            m = pyiqa.create_metric(base, device=device, **options)
             metrics[name] = lambda *x: m(*[t for t in x if t is not None]).item()
         return metrics[name]
 
     os.makedirs(osp.dirname(args.csv), exist_ok=True)
     new = not osp.exists(args.csv)
-    done = set()
-    if not new:  # continue an interrupted evaluation
-        with open(args.csv, newline='') as f:
-            done = {(r['run'], r['dataset'], r['size']) for r in csv.DictReader(f)}
+    # Continue an interrupted evaluation.
+    done = {(r['run'], r['dataset'], r['size']) for r in read_rows(args.csv)}
     with open(args.csv, 'a', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         if new:
@@ -71,8 +93,15 @@ def main():
             for size in (int(s) for s in args.sizes.split(',')):
                 if (args.run, name, str(size or 'native')) in done:
                     continue
+                scores = list(names)
+                for extra in PAPER if name == 'rtts' and not size else ():
+                    try:
+                        metric(extra)
+                        scores.append(extra)
+                    except Exception as exc:  # noqa: BLE001 - its weights may not be cached
+                        print(f'SKIP metric {extra}: {type(exc).__name__}: {exc}')
                 means, diag = stream.evaluate(net, device, f'{name}@{size or "native"}', hazy, gt, size or None,
-                                              {m: (metric(m), m in PAIRED) for m in names}, args.limit)
+                                              {m: (metric(m), m in PAIRED) for m in scores}, args.limit)
                 warns = stream.flag_row(name, means, diag)
                 row = dict(run=args.run, generator=args.kind, weights=args.weights, dataset=name,
                            size=size or 'native', n=max(diag['counts'].values()), warnings='; '.join(warns))

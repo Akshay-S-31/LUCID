@@ -16,7 +16,7 @@ mkdir -p experiments/ablation_v2
 if ! flock -n experiments/ablation_v2/lock true; then
   echo "Already running. Watch it with: tail -f experiments/ablation_v2/status.txt"; exit 0
 fi
-git submodule update --init third_party/HazeFlow
+git submodule update --init third_party/HazeFlow third_party/PRISM
 "$PY" -c "import gdown" 2>/dev/null || "$PY" -m pip install -q gdown
 # Own session, no terminal: closing the window or AnyDesk does not stop it.
 LOG=experiments/ablation_v2/runner.log
