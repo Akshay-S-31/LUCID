@@ -45,6 +45,11 @@ RUNS = [
     ('e1_e7', {'use_airlight_est': True, 'memory_bank_mode': 'region'}),
     ('e1_e7_e5', {'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}),
 ]
+# Full v2 minus one part, after everything else. v2 without E5 is e1_e7 above.
+EXTRA_RUNS = [
+    ('e7_e5', {'memory_bank_mode': 'region', 'use_aleatoric': True}),
+    ('e1_e5', {'use_airlight_est': True, 'use_aleatoric': True}),
+]
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
 
@@ -275,15 +280,14 @@ def decide(platform):
     return choice
 
 
-def ablation(platform, choice):
-    """Train and evaluate the four runs on one generator."""
+def ablation(platform, choice, runs):
+    """Train and evaluate `runs` on one generator."""
     iters = choice['iters']
     hours = iters * choice['speed'] / 3600
-    say(f'PLAN: {len(choice["runs"])} runs of {iters} iterations on {platform}, about {hours:.1f} h each')
-    for name, flags in RUNS:
-        if name not in choice['runs']:
-            say(f'SKIPPED {name}: its short run failed')
-            continue
+    tested = [name for name, _ in RUNS]
+    runs = [(name, flags) for name, flags in runs if name not in tested or name in choice['runs']]
+    say(f'PLAN: {len(runs)} runs of {iters} iterations on {platform}, about {hours:.1f} h each')
+    for name, flags in runs:
         exp, log = f'v2_{platform}_{name}', f'train_{platform}_{name}.log'
         final = f'experiments/{exp}/models/net_g_latest.pth'
         config = write_config(platform, exp, flags, iters)
@@ -343,7 +347,10 @@ def main():
             say(f'{platform} is not usable, moving on')
             continue
         usable.append(platform)
-        ablation(platform, choice)
+        for name, _ in RUNS:
+            if name not in choice['runs']:
+                say(f'SKIPPED {name}: its short run failed')
+        ablation(platform, choice, RUNS)
         if platform == 'prism':  # the starting point, and PRISM's own adaptation to real haze
             evaluate('prism', f'{PRISM}/s1.pth', 'prism_s1')
             evaluate('prism', f'{PRISM}/s2.pth', 'prism_published')
@@ -356,6 +363,8 @@ def main():
     prepare_references()
     evaluate('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
     evaluate('corun', 'CORUN+.pth', 'corun_plus')
+    say('main results complete, continuing with the two extra ablation runs')
+    ablation(platform, choice, EXTRA_RUNS)
     if not glob.glob(f'{OUT}/evaluated_*'):
         stop('training is finished but nothing was evaluated; copy the test sets and start again')
     say('=== all done. Results: results/ablation_v2.csv ===')
