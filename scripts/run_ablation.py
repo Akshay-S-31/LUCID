@@ -1,6 +1,6 @@
 """Run the LUCID v2 ablation end to end: setup, checks, timing, training, evaluation.
 
-The same four runs are done on PRISM's generator first, then on CORUN.
+The runs use PRISM's generator. CORUN is the fallback, used only if PRISM fails.
 
 Started by scripts/start_ablation.sh. Safe to start again at any point: finished
 runs are skipped and an interrupted run resumes from its last checkpoint.
@@ -29,7 +29,7 @@ os.chdir(ROOT)
 OUT = 'experiments/ablation_v2'
 PAUSE = osp.join(ROOT, OUT, 'PAUSE')
 DEADLINE = None
-PLATFORMS = ('prism', 'corun')
+PLATFORMS = ('prism', 'corun')  # the first usable one is used
 # Official checkpoints, from the README of each repository.
 PRISM = 'pretrained_weights/prism'
 PRISM_IDS = {'s1': '1YU09dIpD6AWsI6r8uRn8Tdi_HZeQm6ya', 's2': '1s_233VtaVAK6spduHL1uDDdapYlauWQd'}
@@ -348,6 +348,7 @@ def main():
             evaluate('prism', f'{PRISM}/s1.pth', 'prism_s1')
             evaluate('prism', f'{PRISM}/s2.pth', 'prism_published')
             compare_with_paper()
+        break
     if not usable:
         stop('no generator passed its short runs')
 
