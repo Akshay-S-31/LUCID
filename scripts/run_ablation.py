@@ -198,6 +198,11 @@ def evaluate(kind, weights, name):
     done = f'{OUT}/evaluated_{name}'
     if osp.exists(done) or not osp.isfile(weights):
         return
+    waiting = [d for d in ('Datasets/SOTS/indoor/gt_aligned', 'Datasets/SOTS/outdoor/gt', 'Datasets/RTTS/RTTS/JPEGImages')
+               if not osp.isdir(d)]
+    if waiting:
+        say(f'evaluation of {name} postponed, test sets not copied yet: {waiting}')
+        return
     code = run([sys.executable, 'scripts/eval/eval_v2.py', '--kind', kind, '--weights', weights, '--run', name], f'eval_{name}.log')
     say(f'{"evaluated" if code == 0 else "EVALUATION FAILED for"} {name}')
     if code == 0:
@@ -294,10 +299,16 @@ def main():
         prune(exp)
         evaluate(platform, final, exp)
 
+    for name, _ in RUNS:  # anything postponed above
+        exp = f'v2_{platform}_{name}'
+        evaluate(platform, f'experiments/{exp}/models/net_g_latest.pth', exp)
+
     # Reference rows under the same evaluation. No training involved.
     evaluate('hazeflow', f'{WEIGHTS}/pretrained.pth', 'hazeflow_pretrained')
     evaluate('hazeflow', f'{WEIGHTS}/published.pth', 'hazeflow_published')
     evaluate('corun', 'CORUN+.pth', 'corun_plus')
+    if not glob.glob(f'{OUT}/evaluated_*'):
+        stop('training is finished but nothing was evaluated; copy the test sets and start again')
     say('=== all done. Results: results/ablation_v2.csv ===')
 
 
