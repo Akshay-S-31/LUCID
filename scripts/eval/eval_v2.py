@@ -5,6 +5,10 @@ recorded SOTS-Indoor and RTTS values in results/experiments.csv; size 0 is
 native resolution, where RTTS also gets the metrics of the PRISM paper. Nothing
 is written except one CSV row per set and size.
 
+I-HAZE and O-HAZE photos are up to 16 MP, which no generator here fits on 24 GB.
+Their native rows are replaced by `max1600`: longer side reduced to 1600 pixels,
+aspect ratio kept, hazy and clean image alike.
+
     python scripts/eval/eval_v2.py --kind hazeflow --weights <net_g.pth> --run lucid_v1
 """
 import argparse
@@ -13,6 +17,7 @@ import os
 import os.path as osp
 import sys
 
+import cv2
 import torch
 
 HERE = osp.dirname(osp.abspath(__file__))
@@ -29,6 +34,7 @@ SETS = {
     'nhhaze': ('Datasets/nhhaze/hazy', 'Datasets/nhhaze/gt', PAIRED),
     'rtts': ('Datasets/RTTS/RTTS/JPEGImages', None, BLIND),
 }
+CAP, CAPPED = 1600, ('ihaze_test', 'ohaze_test')
 # Reported by the PRISM paper on RTTS at native size. NIMA is its VGG16-AVA variant.
 PAPER = {'nima_vgg': ('nima', dict(base_model_name='vgg16', train_dataset='ava', num_classes=10)),
          'musiq': ('musiq', {}), 'paq2piq': ('paq2piq', {}), 'clipiqa': ('clipiqa', {})}
@@ -52,6 +58,21 @@ def read_rows(path):
     return rows
 
 
+def capped_reader(read):
+    """Wrap the image reader so that native images stay within CAP pixels a side."""
+    def reader(path, device, size=None):
+        if size:
+            return read(path, device, size)
+        img = read(path, 'cpu')
+        if img is not None and max(img.shape[-2:]) > CAP:
+            h, w = img.shape[-2:]
+            new = (round(w * CAP / max(h, w)), round(h * CAP / max(h, w)))
+            arr = cv2.resize(img[0].permute(1, 2, 0).numpy(), new, interpolation=cv2.INTER_AREA)
+            img = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+        return None if img is None else img.contiguous().to(device)
+    return reader
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--kind', choices=['prism', 'corun', 'hazeflow'], required=True)
@@ -69,6 +90,7 @@ def main():
     if args.kind != 'corun':  # the wrappers apply each model's official padding
         stream.pad_to = lambda t, factor=8: (t, *t.shape[-2:])
     metrics = {}
+    read = stream.read_tensor
 
     def metric(name):
         if name not in metrics:
@@ -91,8 +113,12 @@ def main():
                 print(f'SKIP {name}: {hazy} not found')
                 continue
             for size in (int(s) for s in args.sizes.split(',')):
-                if (args.run, name, str(size or 'native')) in done:
+                capped = not size and name in CAPPED
+                label = str(size) if size else f'max{CAP}' if capped else 'native'
+                if (args.run, name, label) in done:
                     continue
+                stream.read_tensor = capped_reader(read) if capped else read
+                torch.cuda.empty_cache()
                 scores = list(names)
                 for extra in PAPER if name == 'rtts' and not size else ():
                     try:
@@ -100,11 +126,11 @@ def main():
                         scores.append(extra)
                     except Exception as exc:  # noqa: BLE001 - its weights may not be cached
                         print(f'SKIP metric {extra}: {type(exc).__name__}: {exc}')
-                means, diag = stream.evaluate(net, device, f'{name}@{size or "native"}', hazy, gt, size or None,
+                means, diag = stream.evaluate(net, device, f'{name}@{label}', hazy, gt, size or None,
                                               {m: (metric(m), m in PAIRED) for m in scores}, args.limit)
                 warns = stream.flag_row(name, means, diag)
                 row = dict(run=args.run, generator=args.kind, weights=args.weights, dataset=name,
-                           size=size or 'native', n=max(diag['counts'].values()), warnings='; '.join(warns))
+                           size=label, n=max(diag['counts'].values()), warnings='; '.join(warns))
                 row.update({k: f'{v:.4f}' for k, v in means.items()})
                 writer.writerow(row)
                 f.flush()
