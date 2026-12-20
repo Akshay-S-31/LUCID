@@ -115,12 +115,16 @@ class QuadtreeRouter(nn.Module):
         self.max_batch = max(1, int(max_batch))
 
     @torch.no_grad()
-    def forward(self, image, u_joint):
+    def forward(self, image, u_joint, aleatoric=None, tau_ale=None):
         """Build the reliability mask M for one batch.
 
         Args:
             image (Tensor): the pseudo-label being judged, [B, 3, H, W] in [0,1].
             u_joint (Tensor): joint uncertainty in [0,1], [B, 1, H, W].
+            aleatoric (Tensor, optional): sigma^2_ale, [B, 1, H, W]. With
+                `tau_ale`, leaves whose mean exceeds it are also zeroed. None
+                reproduces LUCID v1.
+            tau_ale (float, optional): aleatoric discard threshold.
 
         Returns:
             Tensor: mask M in [0, 1], shape [B, 1, H, W], differentiably
@@ -166,6 +170,11 @@ class QuadtreeRouter(nn.Module):
             return mask
 
         self._paint(image, mask, leaves)
+        if aleatoric is not None and tau_ale is not None:
+            for (b, top, left, sz, _) in leaves:
+                bot, right = min(top + sz, H), min(left + sz, W)
+                if aleatoric[b, :, top:bot, left:right].mean() > tau_ale:
+                    mask[b, :, top:bot, left:right] = 0.0
         return mask
 
     def _paint(self, image, mask, leaves):

@@ -1,5 +1,6 @@
 import datetime
 import logging
+import os
 import math
 import time
 import torch
@@ -202,6 +203,8 @@ def train_pipeline(root_path):
                 real_strong = train_data['real_strong']
             if train_data.get('real_name') is not None:
                 real_name = train_data['real_name']
+            if train_data.get('A') is not None:
+                airlight = train_data['A']
 
             if mini_batch_size < batch_size:
                 indices = random.sample(range(0, batch_size), k=mini_batch_size)
@@ -219,6 +222,8 @@ def train_pipeline(root_path):
                     for i in indices:
                         temp_real_name.append(real_name[i])
                     real_name = temp_real_name
+                if train_data.get('A') is not None:
+                    airlight = airlight[indices]
 
             if mini_gt_size < gt_size:
                 x0 = int((gt_size - mini_gt_size) * random.random())
@@ -253,6 +258,9 @@ def train_pipeline(root_path):
             # real name
             if train_data.get('real_name') is not None:
                 data_dict.update({'real_name': real_name})
+            # true airlight of the synthetic batch
+            if train_data.get('A') is not None:
+                data_dict.update({'A': airlight})
             # gt size
             data_dict.update({'gt_size': gt_size})
             # mini gt size
@@ -281,6 +289,16 @@ def train_pipeline(root_path):
                     torch.distributed.barrier()
                 logger.info('Saving models and training states.')
                 model.save(epoch, current_iter)
+
+            # Pause on request: save everything at this iteration and leave.
+            # Only active when LUCID_PAUSE_FILE is set (scripts/run_ablation.py).
+            pause_file = os.environ.get('LUCID_PAUSE_FILE')
+            if pause_file and osp.exists(pause_file):
+                logger.info(f'Pause requested. Saving at iter {current_iter}.')
+                if hasattr(model, 'memory_bank'):
+                    model.save_memory_bank(current_iter)
+                model.save(epoch, current_iter)
+                raise SystemExit(75)
 
             # validation
             if opt.get('val') is not None and (current_iter % opt['val']['val_freq'] == 0):

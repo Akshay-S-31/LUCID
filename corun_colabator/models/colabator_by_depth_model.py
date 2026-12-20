@@ -21,6 +21,16 @@ import corun_colabator.archs.open_clip as open_clip
 import corun_colabator.archs.memory_bank as memory_bank
 from corun_colabator.archs.corun_arch import enable_mc_dropout, disable_mc_dropout
 from corun_colabator.archs.quadtree_router import QuadtreeRouter, joint_uncertainty
+from corun_colabator.archs.aleatoric_head import AleatoricHead, beta_nll_loss
+from corun_colabator.utils.airlight import estimate_airlight
+
+
+def airlight_term(transmission, airlight=None):
+    """Scattered light A*(1 - T) of the ASM. None means A = 1 (LUCID v1)."""
+    if airlight is None:
+        return 1 - transmission
+    return airlight * (1 - transmission)
+
 
 class Mixing_Augment:
     def __init__(self, mixup_beta, use_identity, device):
@@ -101,6 +111,60 @@ class Colabator_by_Depth(SRModel):
                 tau_crit=float(cfg.get('tau_crit', 0.22)),
                 max_batch=int(cfg.get('scorer_batch', 64)),
             )
+
+        # LUCID v2 switches. Every default reproduces v1.
+        self.use_airlight_est = bool(cfg.get('use_airlight_est', False))
+        self.use_aleatoric = bool(cfg.get('use_aleatoric', False))
+        self.ale_warmup = int(cfg.get('ale_warmup_iters', 1000))
+        self.ale_percentile = float(cfg.get('ale_percentile', 0.90))
+        self._ale_samples = []
+        if self.use_aleatoric and self.quadtree_router is None:
+            raise ValueError('use_aleatoric needs use_quadtree: true')
+
+    def setup_optimizers(self):
+        super(Colabator_by_Depth, self).setup_optimizers()
+        # The aleatoric head has its own optimizer: it is trained on synthetic
+        # pairs and shares no parameter or gradient with the generator.
+        if self.opt['colabator'].get('use_aleatoric', False):
+            self.net_ale = AleatoricHead().to(self.device)
+            self.optimizer_ale = torch.optim.Adam(
+                self.net_ale.parameters(), lr=float(self.opt['colabator'].get('ale_lr', 1e-4)))
+            self.optimizers.append(self.optimizer_ale)
+
+    def save(self, epoch, current_iter):
+        if getattr(self, 'net_ale', None) is not None:
+            self.save_network(self.net_ale, 'net_ale', current_iter)
+        super(Colabator_by_Depth, self).save(epoch, current_iter)
+
+    def resume_training(self, resume_state):
+        super(Colabator_by_Depth, self).resume_training(resume_state)
+        models_dir, it = self.opt['path']['models'], resume_state['iter']
+        if getattr(self, 'net_ale', None) is not None:
+            self.load_network(self.net_ale, osp.join(models_dir, f'net_ale_{it}.pth'), True, 'params')
+        # v1 starts an empty label pool on resume; the v2 configs restore it.
+        if self.opt['colabator'].get('resume_memory_bank', False):
+            self.memory_bank.load(osp.join(models_dir, 'memory_bank', str(it), 'memory_bank.pkl'))
+
+    @torch.no_grad()
+    def aleatoric_variance(self, real, scene, transmission, current_iter):
+        """sigma^2_ale of the teacher prediction, and the discard threshold.
+
+        tau_ale is one number for the whole run: the `ale_percentile` quantile
+        of 8x8 block means over the real images seen in the second half of the
+        warm-up. Until it is set, nothing is discarded.
+        """
+        var = self.net_ale(real, scene, transmission).exp()
+        if torch.isnan(self.net_ale.tau_ale):
+            if current_iter > self.ale_warmup // 2:
+                self._ale_samples.append(F.avg_pool2d(var, 8).flatten().cpu())
+            enough = len(self._ale_samples) >= max(1, min(100, self.ale_warmup // 4))
+            if current_iter >= self.ale_warmup and enough:
+                tau = torch.quantile(torch.cat(self._ale_samples), self.ale_percentile)
+                self.net_ale.tau_ale.fill_(tau.item())
+                self._ale_samples = []
+                get_root_logger().info(f'tau_ale set to {tau.item():.4e} at iter {current_iter}')
+        tau = self.net_ale.tau_ale.item()
+        return var, (None if np.isnan(tau) else tau)
 
     def score_blocks(self, blocks):
         """Combined DA-CLIP + MUSIQ reliability weight for a batch of crops.
@@ -205,7 +269,8 @@ class Colabator_by_Depth(SRModel):
         self.nr_iqa = self.model_to_device(self.nr_iqa).eval()
 
     def init_mmb(self):
-        self.memory_bank = memory_bank.Memory_bank().to('cpu')
+        self.memory_bank = memory_bank.Memory_bank(
+            mode=self.opt['colabator'].get('memory_bank_mode', 'colabator')).to('cpu')
         memory_bank_path = self.opt['path'].get('pretrain_network_memory_bank', None)
         if memory_bank_path is not None:
             self.memory_bank.load_state_dict(torch.load(memory_bank_path))
@@ -281,6 +346,8 @@ class Colabator_by_Depth(SRModel):
             self.real = data['real'].to(self.device)
         if 't' in data:
             self.transmission = data['t'].to(self.device)
+        if 'A' in data:
+            self.airlight = data['A'].to(self.device)
         if 'real_strong' in data:
             self.real_strong = data['real_strong'].to(self.device)
         if 'real_name' in data:
@@ -321,7 +388,7 @@ class Colabator_by_Depth(SRModel):
             _, _, h, w = self.output.size()
             self.output = self.output[:, :, 0:h - mod_pad_h * scale, 0:w - mod_pad_w * scale]
 
-    def labal_selection(self, teacher_transmission, teacher, joint_uncertainty_map=None, phys_error=None): # teacher is pseudo label
+    def labal_selection(self, teacher_transmission, teacher, joint_uncertainty_map=None, phys_error=None, aleatoric=None, tau_ale=None): # teacher is pseudo label
         teacher_tar = teacher.detach()
         original_shape = teacher_tar.size()
         with torch.no_grad():
@@ -376,7 +443,7 @@ class Colabator_by_Depth(SRModel):
             # Joint quadtree spatial routing. The router scores each leaf with
             # the same DA-CLIP + MUSIQ evaluator used above, producing the
             # multi-scale reliability mask.
-            teacher_mask = self.quadtree_router(teacher_tar, joint_uncertainty_map)
+            teacher_mask = self.quadtree_router(teacher_tar, joint_uncertainty_map, aleatoric, tau_ale)
 
             # Physical ASM gate (paper Eq. 5). The paper specifies both
             # mechanisms: the gate accepts a block only when its reconstruction
@@ -458,7 +525,14 @@ class Colabator_by_Depth(SRModel):
         outputs, transmissions = self.net_g(self.lq, finetune=True)
         output = outputs[0].clamp(0, 1)
         transmission = transmissions[0]
-        recon_lq = output * transmission + (1 - transmission)
+        # E1: the true airlight for synthetic images, an estimate for real ones.
+        # The strongly augmented image gets its own, as colour jitter moves A.
+        a_syn = a_real = a_strong = None
+        if self.use_airlight_est:
+            a_syn = self.airlight
+            a_real = estimate_airlight(self.real)
+            a_strong = estimate_airlight(self.real_strong)
+        recon_lq = output * transmission + airlight_term(transmission, a_syn)
 
         # Teacher-only MC Dropout: K stochastic passes give the means that feed
         # the ASM reconstruction and the variances that feed the router
@@ -467,7 +541,7 @@ class Colabator_by_Depth(SRModel):
 
         # Physical drift error (paper Eq. 4-5): how well the teacher's own
         # prediction re-explains the observed hazy image under the ASM.
-        I_recon = pseudo_label * pseudo_transmission + (1 - pseudo_transmission)
+        I_recon = pseudo_label * pseudo_transmission + airlight_term(pseudo_transmission, a_real)
         phys_error = torch.mean((I_recon - self.real) ** 2, dim=1, keepdim=True)
 
         # Joint uncertainty map (paper Eq. 8). With the quadtree enabled this
@@ -479,12 +553,16 @@ class Colabator_by_Depth(SRModel):
         else:
             joint_uncertainty_map = phys_error
 
+        var_ale = tau_ale = None
+        if self.use_aleatoric:
+            var_ale, tau_ale = self.aleatoric_variance(self.real, pseudo_label, pseudo_transmission, current_iter)
+
         real_outputs, real_transmissions = self.net_g(self.real_strong, finetune=True)
         real_output = real_outputs[0]
         real_transmission = real_transmissions[0]
         pseudo_transmission, pseudo_label, pseudo_mask = self.labal_selection(
-            pseudo_transmission, pseudo_label, joint_uncertainty_map, phys_error)
-        recon_real_lq = real_output * real_transmission + (1 - real_transmission)
+            pseudo_transmission, pseudo_label, joint_uncertainty_map, phys_error, var_ale, tau_ale)
+        recon_real_lq = real_output * real_transmission + airlight_term(real_transmission, a_strong)
 
         ###########################################
         # this is a sample
@@ -538,7 +616,39 @@ class Colabator_by_Depth(SRModel):
         ###########################################
 
         l_total.backward()
-        self.optimizer_g.step()
+        # Optional clipping (off in v1). A non-finite gradient skips the step
+        # instead of destroying the run.
+        clip_norm = self.opt['train'].get('grad_clip_norm', None)
+        if clip_norm:
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.net_g.parameters(), float(clip_norm))
+            loss_dict['grad_norm'] = grad_norm
+            if torch.isfinite(grad_norm):
+                self.optimizer_g.step()
+            else:
+                self.skipped_steps = getattr(self, 'skipped_steps', 0) + 1
+                self.optimizer_g.zero_grad()
+            loss_dict['skipped_steps'] = torch.tensor(float(getattr(self, 'skipped_steps', 0)))
+        else:
+            self.optimizer_g.step()
+
+        if self.use_aleatoric:
+            # Synthetic pairs only. J and T are detached, so the generator gets
+            # no gradient from this loss.
+            self.optimizer_ale.zero_grad()
+            log_var = self.net_ale(self.lq, output, transmission)
+            sq_err = ((self.gt - output.detach()) ** 2).mean(dim=1, keepdim=True)
+            l_ale = beta_nll_loss(log_var, sq_err)
+            l_ale.backward()
+            self.optimizer_ale.step()
+            loss_dict['l_ale'] = l_ale.detach()
+            loss_dict['ale_log_var'] = log_var.detach().mean()
+            if tau_ale is not None:
+                loss_dict['ale_discard'] = (F.avg_pool2d(var_ale, 8) > tau_ale).float().mean()
+        if self.use_airlight_est:
+            loss_dict['airlight_real'] = a_real.mean()
+            loss_dict['airlight_syn_err'] = (estimate_airlight(self.lq) - self.airlight).abs().mean()
+        if self.memory_bank.replaced_frac is not None:
+            loss_dict['pool_replaced'] = torch.tensor(self.memory_bank.replaced_frac)
 
         if self.ema_decay > 0:
             self.model_ema(decay=self.ema_decay)

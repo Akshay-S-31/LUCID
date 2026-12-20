@@ -18,8 +18,15 @@ import os
 
 
 class Memory_bank(nn.Module):
-    def __init__(self):
+    def __init__(self, mode='colabator'):
         super(Memory_bank, self).__init__()
+        if mode not in ('colabator', 'region'):
+            raise ValueError(f'Unknown memory bank mode: {mode}')
+        # 'colabator': replace a whole label when MUSIQ and DA-CLIP both improve.
+        # 'region': keep, at every pixel, the label seen with the highest mask.
+        self.mode = mode
+        # Fraction of pixels replaced on the last revisit, for logging.
+        self.replaced_frac = None
 
         self.dict={
         }
@@ -57,7 +64,34 @@ class Memory_bank(nn.Module):
             self.dict = pickle.load(f)
 
     @torch.no_grad()
+    def merge_regions(self, image_name, image, transmission, nriqa, clip_score, mask):
+        """Per-pixel update: a stored label changes only where the new mask is higher.
+
+        This relies on real images being pixel-aligned across iterations. They
+        are resized whole, never cropped or flipped (SemiHazeOnlineDataset).
+        """
+        new = [x.detach().cpu().clone() for x in (image, transmission, nriqa, clip_score, mask)]
+        stored = self.get(image_name)
+        if stored is not None:
+            old_image, old_transmission, _, _, old_mask = stored
+            assert old_image.shape == new[0].shape, 'real images must keep the same size across iterations'
+            take = new[4] > old_mask
+            new[0] = torch.where(take, new[0], old_image)
+            new[1] = torch.where(take, new[1], old_transmission)
+            new[4] = torch.maximum(new[4], old_mask)
+            self.replaced_frac = take.float().mean().item()
+        # MUSIQ and DA-CLIP scores are kept for logging only.
+        self.update(image_name, *new)
+        return new
+
+    @torch.no_grad()
     def forward(self, image_name_list, image_list, transmission_list, nriqa_list, clip_score_list, device, mask=None):
+        if self.mode == 'region':
+            assert mask is not None, "memory_bank_mode 'region' needs the reliability mask"
+            merged = [self.merge_regions(*item) for item in
+                      zip(image_name_list, image_list, transmission_list, nriqa_list, clip_score_list, mask)]
+            return tuple(torch.stack(x).to(device).detach() for x in zip(*merged))
+
         pseudo_label = []
         pseudo_transmission = []
         teacher_nriqa = []

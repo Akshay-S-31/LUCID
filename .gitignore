@@ -8,6 +8,8 @@
 experiments/
 tb_logger/
 
+pretrained_weights/
+
 # Heavy Datasets and Output Images
 Datasets/
 results/

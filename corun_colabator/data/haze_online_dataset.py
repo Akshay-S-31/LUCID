@@ -386,6 +386,10 @@ class SemiHazeOnlineDataset(data.Dataset):
 
         img_real_strong = strong_aug(img_real)
 
+        # True airlight of the synthetic pair. Sampled in BGR, returned in RGB.
+        airlight = np.broadcast_to(A, (3,))[::-1].astype(np.float32).copy()
+        airlight = torch.from_numpy(airlight).view(3, 1, 1)
+
         return {
             'lq': img_lq,
             'gt': img_gt,
@@ -393,6 +397,7 @@ class SemiHazeOnlineDataset(data.Dataset):
             'real_strong': img_real_strong,
             'real_name': real_path.split('/')[-1],
             't': t,
+            'A': airlight,
             'lq_path': gt_path,
             'gt_path': gt_path
         }
