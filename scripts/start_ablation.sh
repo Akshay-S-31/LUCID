@@ -12,13 +12,17 @@ if [ -f experiments/python_path ]; then PATH="$(dirname "$(cat experiments/pytho
 PY="$(command -v python)"
 "$PY" -c "import torch, basicsr, pyiqa, yaml; assert torch.cuda.is_available(), 'no GPU visible'" \
   || { echo "Run scripts/setup_workstation.sh first."; exit 1; }
-command -v tmux >/dev/null || { echo "tmux is not installed."; exit 1; }
 mkdir -p experiments/ablation_v2
 if ! flock -n experiments/ablation_v2/lock true; then
-  echo "Already running. Watch it with: tmux attach -t lucid"; exit 0
+  echo "Already running. Watch it with: tail -f experiments/ablation_v2/status.txt"; exit 0
 fi
-tmux kill-session -t lucid 2>/dev/null || true   # finished session, only a shell left
 git submodule update --init third_party/HazeFlow
 "$PY" -c "import gdown" 2>/dev/null || "$PY" -m pip install -q gdown
-tmux new-session -d -s lucid "PATH='$PATH' PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=0 '$PY' scripts/run_ablation.py ${HOURS:+--hours $HOURS}; echo finished; exec bash"
-echo "Started. Progress: tail -f experiments/ablation_v2/status.txt"
+# Own session, no terminal: closing the window or AnyDesk does not stop it.
+LOG=experiments/ablation_v2/runner.log
+CUDA_VISIBLE_DEVICES=0 setsid nohup "$PY" -u scripts/run_ablation.py ${HOURS:+--hours "$HOURS"} >>"$LOG" 2>&1 </dev/null &
+sleep 5
+if flock -n experiments/ablation_v2/lock true; then
+  echo "STOPPED right after starting. Last lines of $LOG:"; tail -n 20 "$LOG"; exit 1
+fi
+echo "Started. You can close this window. Progress: tail -f experiments/ablation_v2/status.txt"

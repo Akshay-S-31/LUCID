@@ -35,7 +35,7 @@ fi
 BASE="$("$CONDA" info --base)"
 PY="$BASE/envs/lucid/bin/python"
 if [ ! -x "$PY" ]; then
-  "$CONDA" create -y -n lucid -c conda-forge --override-channels python=3.9 pip tmux || die "conda environment failed"
+  "$CONDA" create -y -n lucid -c conda-forge --override-channels python=3.9 pip || die "conda environment failed"
 fi
 if ! "$PY" -c "import torch, torchvision, pyiqa, clip, timm, cv2, mat73, skimage, ftfy, regex, tensorboard, gdown, yaml" 2>/dev/null; then
   CONS="$(mktemp)"
