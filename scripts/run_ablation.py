@@ -50,6 +50,11 @@ EXTRA_RUNS = [
     ('e7_e5', {'memory_bank_mode': 'region', 'use_aleatoric': True}),
     ('e1_e5', {'use_airlight_est': True, 'use_aleatoric': True}),
 ]
+# P1 and P4 again with another seed, to tell a real difference from run-to-run noise.
+SEED_RUNS = [
+    ('lucid_v1_seed1', {'_seed': 1}),
+    ('e1_e7_e5_seed1', {'_seed': 1, 'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}),
+]
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
 
@@ -163,6 +168,9 @@ def write_config(platform, name, flags, iters, **logger):
     with open(f'dehazing_options/train_lucid_v2_{platform}.yml') as f:
         opt = yaml.safe_load(f)
     opt['name'] = name
+    flags = dict(flags)
+    if '_seed' in flags:
+        opt['manual_seed'] = flags.pop('_seed')
     opt['colabator'].update(flags)
     opt['train']['total_iter'] = iters
     opt['logger'].update(logger)
@@ -365,6 +373,8 @@ def main():
     evaluate('corun', 'CORUN+.pth', 'corun_plus')
     say('main results complete, continuing with the two extra ablation runs')
     ablation(platform, choice, EXTRA_RUNS)
+    say('extra ablation runs complete, repeating P1 and P4 with seed 1')
+    ablation(platform, choice, SEED_RUNS)
     if not glob.glob(f'{OUT}/evaluated_*'):
         stop('training is finished but nothing was evaluated; copy the test sets and start again')
     say('=== all done. Results: results/ablation_v2.csv ===')
