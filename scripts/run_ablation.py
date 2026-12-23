@@ -29,7 +29,6 @@ os.chdir(ROOT)
 OUT = 'experiments/ablation_v2'
 PAUSE = osp.join(ROOT, OUT, 'PAUSE')
 DEADLINE = None
-FADE_OK = False
 PLATFORMS = ('prism', 'corun')  # the first usable one is used
 # Official checkpoints, from the README of each repository.
 PRISM = 'pretrained_weights/prism'
@@ -69,6 +68,19 @@ FINAL_RUNS = [
     ('final_no_labelpool', {'_published': True, 'use_airlight_est': True, 'use_aleatoric': True}),
     ('final_airlight_only', {'_published': True, 'use_airlight_est': True}),
 ]
+# V2 and LUCID again with seed 1: shows which differences are larger than run-to-run noise.
+FINAL_SEED_RUNS = [
+    ('final_v2_seed1', dict(V2, _published=True, _seed=1)),
+    ('final_lucid_seed1', {'_published': True, '_seed': 1}),
+]
+# Outputs kept in full for the figures (RTTS outputs of the other runs are deleted after scoring).
+FIGURE_RUNS = {'v2_prism_final_v2', 'v2_prism_final_lucid', 'corun_plus', 'prism_published', 'hazeflow_published',
+               'lucid_paper_5k', 'lucid_paper_30k'}
+# The checkpoints behind the LUCID paper (5k: released LUCID.pth; 30k: Table I FADE).
+LUCID_PAPER = 'experiments/trainS2_CORUN_RIDCP500/models/net_g_{}.pth'
+# CORUN+ under the paper's own scoring, as printed in the paper / docs/REPRODUCE.md.
+PAPER_CORUN_PLUS = {('sots_indoor', 'psnr'): 19.5056, ('sots_indoor', 'ssim'): 0.7417,
+                    ('sots_indoor', 'lpips'): 0.2708, ('ihaze', 'psnr'): 17.2666, ('rtts', 'fade'): 0.8088}
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
 
@@ -282,15 +294,62 @@ def prepare_fade():
     return True
 
 
-def score_fade(kind, weights, name):
-    """FADE on RTTS. Never stops the runner."""
-    done = f'{OUT}/fade_{name}'
-    if osp.exists(done) or not osp.isfile(weights) or not FADE_OK:
-        return
-    code = run([sys.executable, 'scripts/eval/fade_v2.py', '--kind', kind, '--weights', weights, '--run', name],
-               f'fade_{name}.log')
-    say(f'FADE {name}: ' + (tail(f'fade_{name}.log', 1).strip() if code == 0 else 'FAILED\n' + tail(f'fade_{name}.log', 5)))
+def paper_score(kind, weights, name):
+    """Score the way the LUCID paper did (scripts/eval/paper_eval.py). Never stops the runner."""
+    done = f'{OUT}/paper_{name}'
+    if osp.exists(done):
+        return True
+    if not osp.isfile(weights):
+        say(f'paper scoring of {name} skipped: {weights} not found')
+        return False
+    say(f'scoring {name} with the paper\'s protocol')
+    cmd = [sys.executable, 'scripts/eval/paper_eval.py', '--kind', kind, '--weights', weights, '--run', name]
+    code = run(cmd + (['--keep_rtts'] if name in FIGURE_RUNS else []), f'paper_{name}.log')
+    say(f'{"scored" if code == 0 else "PAPER SCORING FAILED for"} {name}' + ('' if code == 0 else ':\n' + tail(f'paper_{name}.log', 8)))
     if code == 0:
+        open(done, 'w').close()
+    return code == 0
+
+
+def check_protocol():
+    """Our run of the paper's scoring on CORUN+ against the values printed in the paper."""
+    if not osp.exists('results/paper_v2.csv'):
+        return
+    with open('results/paper_v2.csv', newline='') as f:
+        rows = {r['dataset']: r for r in csv.DictReader(f) if r['run'] == 'corun_plus'}
+    parts = []
+    for (dataset, key), want in PAPER_CORUN_PLUS.items():
+        got = rows.get(dataset, {}).get(key)
+        if got:
+            mark = 'MATCH' if abs(float(got) - want) <= max(0.002, 0.003 * abs(want)) else 'DIFFERENT'
+            parts.append(f'{dataset} {key} {float(got):.4f} (paper {want}) {mark}')
+    say('paper protocol on CORUN+: ' + ('; '.join(parts) or 'no rows'))
+
+
+def extra_scores(platform, weights, exp, flags):
+    """SOTS-Outdoor (not in the paper's protocol) and, with aleatoric, the sigma check."""
+    done = f'{OUT}/outdoor_{exp}'
+    if not osp.exists(done):
+        code = run([sys.executable, 'scripts/eval/eval_v2.py', '--kind', platform, '--weights', weights, '--run', exp,
+                    '--datasets', 'sots_outdoor'], f'eval_{exp}.log')
+        if code == 0:
+            open(done, 'w').close()
+    done = f'{OUT}/alecheck_{exp}'
+    if flags.get('use_aleatoric') and not osp.exists(done):
+        code = run([sys.executable, 'scripts/checks/check_aleatoric.py', '--exp', exp], f'alecheck_{exp}.log')
+        say(f'aleatoric check {exp}:\n' + tail(f'alecheck_{exp}.log', 3))
+        if code in (0, 2):  # 2 = ran, but the correlation was not positive
+            open(done, 'w').close()
+
+
+def efficiency():
+    done = f'{OUT}/efficiency'
+    if osp.exists(done):
+        return
+    models = [f'prism={PUBLISHED}', 'corun=CORUN+.pth']
+    if run([sys.executable, 'scripts/eval/efficiency_v2.py', *sum([['--model', m] for m in models], [])],
+           'efficiency.log') == 0:
+        say('efficiency:\n' + tail('efficiency.log', 2))
         open(done, 'w').close()
 
 
@@ -329,7 +388,7 @@ def decide(platform):
     return choice
 
 
-def ablation(platform, choice, runs, fade=False):
+def ablation(platform, choice, runs, final=False):
     """Train and evaluate `runs` on one generator."""
     iters = choice['iters']
     hours = iters * choice['speed'] / 3600
@@ -354,13 +413,15 @@ def ablation(platform, choice, runs, fade=False):
             say(f'finished {exp}: {summary(log)}')
             prune(exp)
             open(f'{OUT}/finished_{exp}', 'w').close()
-        evaluate(platform, final, exp)
-        if fade:
-            score_fade(platform, final, exp)
+        if final:
+            paper_score(platform, final, exp)
+            extra_scores(platform, final, exp, flags)
+        else:
+            evaluate(platform, final, exp)
 
 
 def main():
-    global DEADLINE, FADE_OK
+    global DEADLINE
     ap = argparse.ArgumentParser()
     ap.add_argument('--hours', type=float, default=None, help='pause by itself after this many hours')
     args = ap.parse_args()
@@ -419,19 +480,24 @@ def main():
     say('extra ablation runs complete, repeating P1 and P4 with seed 1')
     ablation(platform, choice, SEED_RUNS)
 
-    # Final set. FADE is checked first on two models whose FADE is published
-    # (CORUN+ 0.824 in its paper / 0.809 in LUCID's own scoring, PRISM 0.470).
+    # Final set, scored with the paper's own protocol. First CORUN+, whose
+    # numbers under that protocol are printed in the paper: a check of the scoring.
     if platform == 'prism':
-        FADE_OK = prepare_fade()
-        score_fade('corun', 'CORUN+.pth', 'corun_plus')
-        score_fade('prism', PUBLISHED, 'prism_published')
-        say('FINAL SET: 6 runs from the published PRISM, each trained, scored and FADE-scored')
-        ablation(platform, choice, FINAL_RUNS, fade=True)
-        say('final set complete, adding FADE for the earlier models')
-        score_fade('prism', f'{PRISM}/s1.pth', 'prism_s1')
-        score_fade('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
-        for name, _ in RUNS + EXTRA_RUNS + SEED_RUNS:
-            score_fade('prism', f'experiments/v2_prism_{name}/models/net_g_latest.pth', f'v2_prism_{name}')
+        prepare_fade()
+        paper_score('corun', 'CORUN+.pth', 'corun_plus')
+        check_protocol()
+        say('FINAL SET: 6 runs from the published PRISM, then the reference models, then 2 repeats with seed 1')
+        ablation(platform, choice, FINAL_RUNS[:2], final=True)
+        paper_score('prism', PUBLISHED, 'prism_published')
+        ablation(platform, choice, FINAL_RUNS[2:], final=True)
+        for it in (5000, 30000):
+            paper_score('corun', LUCID_PAPER.format(it), f'lucid_paper_{it // 1000}k')
+        paper_score('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
+        efficiency()
+        say('final set and reference models complete, repeating V2 and LUCID with seed 1')
+        ablation(platform, choice, FINAL_SEED_RUNS, final=True)
+        say('=== FINAL SET DONE. Results: results/paper_v2.csv (main), results/ablation_v2.csv (SOTS-Outdoor), '
+            'results/aleatoric_check.csv, results/efficiency_v2.csv, images in results/paper_v2/ ===')
     if not glob.glob(f'{OUT}/evaluated_*'):
         stop('training is finished but nothing was evaluated; copy the test sets and start again')
     say('=== all done. Results: results/ablation_v2.csv ===')
