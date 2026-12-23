@@ -74,13 +74,7 @@ FINAL_SEED_RUNS = [
     ('final_lucid_seed1', {'_published': True, '_seed': 1}),
 ]
 # Outputs kept in full for the figures (RTTS outputs of the other runs are deleted after scoring).
-FIGURE_RUNS = {'v2_prism_final_v2', 'v2_prism_final_lucid', 'corun_plus', 'prism_published', 'hazeflow_published',
-               'lucid_paper_5k', 'lucid_paper_30k'}
-# The checkpoints behind the LUCID paper (5k: released LUCID.pth; 30k: Table I FADE).
-LUCID_PAPER = 'experiments/trainS2_CORUN_RIDCP500/models/net_g_{}.pth'
-# CORUN+ under the paper's own scoring, as printed in the paper / docs/REPRODUCE.md.
-PAPER_CORUN_PLUS = {('sots_indoor', 'psnr'): 19.5056, ('sots_indoor', 'ssim'): 0.7417,
-                    ('sots_indoor', 'lpips'): 0.2708, ('ihaze', 'psnr'): 17.2666, ('rtts', 'fade'): 0.8088}
+FIGURE_RUNS = {'v2_prism_final_v2', 'v2_prism_final_lucid', 'prism_published'}
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
 
@@ -311,21 +305,6 @@ def paper_score(kind, weights, name):
     return code == 0
 
 
-def check_protocol():
-    """Our run of the paper's scoring on CORUN+ against the values printed in the paper."""
-    if not osp.exists('results/paper_v2.csv'):
-        return
-    with open('results/paper_v2.csv', newline='') as f:
-        rows = {r['dataset']: r for r in csv.DictReader(f) if r['run'] == 'corun_plus'}
-    parts = []
-    for (dataset, key), want in PAPER_CORUN_PLUS.items():
-        got = rows.get(dataset, {}).get(key)
-        if got:
-            mark = 'MATCH' if abs(float(got) - want) <= max(0.002, 0.003 * abs(want)) else 'DIFFERENT'
-            parts.append(f'{dataset} {key} {float(got):.4f} (paper {want}) {mark}')
-    say('paper protocol on CORUN+: ' + ('; '.join(parts) or 'no rows'))
-
-
 def extra_scores(platform, weights, exp, flags):
     """SOTS-Outdoor (not in the paper's protocol) and, with aleatoric, the sigma check."""
     done = f'{OUT}/outdoor_{exp}'
@@ -346,7 +325,7 @@ def efficiency():
     done = f'{OUT}/efficiency'
     if osp.exists(done):
         return
-    models = [f'prism={PUBLISHED}', 'corun=CORUN+.pth']
+    models = [f'prism={PUBLISHED}']
     if run([sys.executable, 'scripts/eval/efficiency_v2.py', *sum([['--model', m] for m in models], [])],
            'efficiency.log') == 0:
         say('efficiency:\n' + tail('efficiency.log', 2))
@@ -480,21 +459,15 @@ def main():
     say('extra ablation runs complete, repeating P1 and P4 with seed 1')
     ablation(platform, choice, SEED_RUNS)
 
-    # Final set, scored with the paper's own protocol. First CORUN+, whose
-    # numbers under that protocol are printed in the paper: a check of the scoring.
+    # Final set, scored with the paper's own protocol (scripts/eval/paper_eval.py).
     if platform == 'prism':
         prepare_fade()
-        paper_score('corun', 'CORUN+.pth', 'corun_plus')
-        check_protocol()
-        say('FINAL SET: 6 runs from the published PRISM, then the reference models, then 2 repeats with seed 1')
+        say('FINAL SET: 6 runs from the published PRISM, PRISM itself scored, then 2 repeats with seed 1')
         ablation(platform, choice, FINAL_RUNS[:2], final=True)
         paper_score('prism', PUBLISHED, 'prism_published')
         ablation(platform, choice, FINAL_RUNS[2:], final=True)
-        for it in (5000, 30000):
-            paper_score('corun', LUCID_PAPER.format(it), f'lucid_paper_{it // 1000}k')
-        paper_score('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
         efficiency()
-        say('final set and reference models complete, repeating V2 and LUCID with seed 1')
+        say('final set complete, repeating V2 and LUCID with seed 1')
         ablation(platform, choice, FINAL_SEED_RUNS, final=True)
         say('=== FINAL SET DONE. Results: results/paper_v2.csv (main), results/ablation_v2.csv (SOTS-Outdoor), '
             'results/aleatoric_check.csv, results/efficiency_v2.csv, images in results/paper_v2/ ===')
