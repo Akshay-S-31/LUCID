@@ -29,6 +29,7 @@ os.chdir(ROOT)
 OUT = 'experiments/ablation_v2'
 PAUSE = osp.join(ROOT, OUT, 'PAUSE')
 DEADLINE = None
+FADE_OK = False
 PLATFORMS = ('prism', 'corun')  # the first usable one is used
 # Official checkpoints, from the README of each repository.
 PRISM = 'pretrained_weights/prism'
@@ -54,6 +55,18 @@ EXTRA_RUNS = [
 SEED_RUNS = [
     ('lucid_v1_seed1', {'_seed': 1}),
     ('e1_e7_e5_seed1', {'_seed': 1, 'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}),
+]
+# The final set: the same recipe as the LUCID paper (start from the published,
+# already real-haze-adapted model, here PRISM's S2), with every part ablated.
+# Most important first, so a shortened session still has the main comparison.
+V2 = {'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}
+S2_RUNS = [
+    ('s2_v2', dict(V2, _start='s2')),                                          # LUCID v2
+    ('s2_lucid', {'_start': 's2'}),                                            # LUCID, no additions
+    ('s2_no_e5', {'_start': 's2', 'use_airlight_est': True, 'memory_bank_mode': 'region'}),  # v2 without aleatoric
+    ('s2_no_e1', {'_start': 's2', 'memory_bank_mode': 'region', 'use_aleatoric': True}),     # v2 without airlight
+    ('s2_no_e7', {'_start': 's2', 'use_airlight_est': True, 'use_aleatoric': True}),         # v2 without label pool
+    ('s2_e1', {'_start': 's2', 'use_airlight_est': True}),                     # LUCID + airlight only
 ]
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
@@ -171,6 +184,8 @@ def write_config(platform, name, flags, iters, **logger):
     flags = dict(flags)
     if '_seed' in flags:
         opt['manual_seed'] = flags.pop('_seed')
+    if '_start' in flags:  # starting weights other than the config's S1
+        opt['path']['pretrain_network_g'] = f'./{PRISM}/{flags.pop("_start")}.pth'
     opt['colabator'].update(flags)
     opt['train']['total_iter'] = iters
     opt['logger'].update(logger)
@@ -253,6 +268,31 @@ def evaluate(kind, weights, name):
         open(done, 'w').close()
 
 
+def prepare_fade():
+    """Install PyFADE (pip package fade-python) without touching the installed numpy."""
+    check = [sys.executable, '-c', 'import numpy, pyfade; pyfade.fade(numpy.zeros((64, 64, 3), "uint8") + 128)']
+    if run(check, 'setup.log') == 0:
+        return True
+    import numpy
+    run([sys.executable, '-m', 'pip', 'install', 'fade-python', f'numpy=={numpy.__version__}'], 'setup.log', ONLINE)
+    if run(check, 'setup.log'):
+        say('FADE is not available, its scores will be missing:\n' + tail('setup.log', 8))
+        return False
+    return True
+
+
+def score_fade(kind, weights, name):
+    """FADE on RTTS. Never stops the runner."""
+    done = f'{OUT}/fade_{name}'
+    if osp.exists(done) or not osp.isfile(weights) or not FADE_OK:
+        return
+    code = run([sys.executable, 'scripts/eval/fade_v2.py', '--kind', kind, '--weights', weights, '--run', name],
+               f'fade_{name}.log')
+    say(f'FADE {name}: ' + (tail(f'fade_{name}.log', 1).strip() if code == 0 else 'FAILED\n' + tail(f'fade_{name}.log', 5)))
+    if code == 0:
+        open(done, 'w').close()
+
+
 def compare_with_paper():
     """Our scores for the published PRISM model next to the paper's (RTTS, native size)."""
     paper = {'musiq': 70.02, 'paq2piq': 74.05, 'clipiqa': 0.456, 'nima_vgg': 5.347}
@@ -288,7 +328,7 @@ def decide(platform):
     return choice
 
 
-def ablation(platform, choice, runs):
+def ablation(platform, choice, runs, fade=False):
     """Train and evaluate `runs` on one generator."""
     iters = choice['iters']
     hours = iters * choice['speed'] / 3600
@@ -314,10 +354,12 @@ def ablation(platform, choice, runs):
             prune(exp)
             open(f'{OUT}/finished_{exp}', 'w').close()
         evaluate(platform, final, exp)
+        if fade:
+            score_fade(platform, final, exp)
 
 
 def main():
-    global DEADLINE
+    global DEADLINE, FADE_OK
     ap = argparse.ArgumentParser()
     ap.add_argument('--hours', type=float, default=None, help='pause by itself after this many hours')
     args = ap.parse_args()
@@ -375,6 +417,20 @@ def main():
     ablation(platform, choice, EXTRA_RUNS)
     say('extra ablation runs complete, repeating P1 and P4 with seed 1')
     ablation(platform, choice, SEED_RUNS)
+
+    # Final set. FADE is checked first on two models whose FADE is published
+    # (CORUN+ 0.824 in its paper / 0.809 in LUCID's own scoring, PRISM 0.470).
+    if platform == 'prism':
+        FADE_OK = prepare_fade()
+        score_fade('corun', 'CORUN+.pth', 'corun_plus')
+        score_fade('prism', f'{PRISM}/s2.pth', 'prism_published')
+        say('FINAL SET: 6 runs from the published PRISM (S2), each trained, scored and FADE-scored')
+        ablation(platform, choice, S2_RUNS, fade=True)
+        say('final set complete, adding FADE for the earlier models')
+        score_fade('prism', f'{PRISM}/s1.pth', 'prism_s1')
+        score_fade('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
+        for name, _ in RUNS + EXTRA_RUNS + SEED_RUNS:
+            score_fade('prism', f'experiments/v2_prism_{name}/models/net_g_latest.pth', f'v2_prism_{name}')
     if not glob.glob(f'{OUT}/evaluated_*'):
         stop('training is finished but nothing was evaluated; copy the test sets and start again')
     say('=== all done. Results: results/ablation_v2.csv ===')
