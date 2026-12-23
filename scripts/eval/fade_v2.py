@@ -5,7 +5,7 @@ implementation behind fade_results/run_fade_rtts.py. Each dehazed output is
 rounded to 8 bits first, exactly what saving it as a PNG and scoring the file
 would give, so the numbers compare with the FADE values in the LUCID paper.
 
-    python scripts/eval/fade_v2.py --kind prism --weights <net_g.pth> --run v2_prism_s2_v2
+    python scripts/eval/fade_v2.py --kind prism --weights <net_g.pth> --run v2_prism_final_v2
 """
 import argparse
 import csv

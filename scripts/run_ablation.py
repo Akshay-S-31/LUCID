@@ -56,17 +56,18 @@ SEED_RUNS = [
     ('lucid_v1_seed1', {'_seed': 1}),
     ('e1_e7_e5_seed1', {'_seed': 1, 'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}),
 ]
-# The final set: the same recipe as the LUCID paper (start from the published,
-# already real-haze-adapted model, here PRISM's S2), with every part ablated.
+# The final set: the same recipe as the LUCID paper, which started from the
+# published, already real-haze-adapted CORUN+. Here: the published PRISM.
 # Most important first, so a shortened session still has the main comparison.
+PUBLISHED = f'{PRISM}/s2.pth'  # the published PRISM model (file name from its download)
 V2 = {'use_airlight_est': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}
-S2_RUNS = [
-    ('s2_v2', dict(V2, _start='s2')),                                          # LUCID v2
-    ('s2_lucid', {'_start': 's2'}),                                            # LUCID, no additions
-    ('s2_no_e5', {'_start': 's2', 'use_airlight_est': True, 'memory_bank_mode': 'region'}),  # v2 without aleatoric
-    ('s2_no_e1', {'_start': 's2', 'memory_bank_mode': 'region', 'use_aleatoric': True}),     # v2 without airlight
-    ('s2_no_e7', {'_start': 's2', 'use_airlight_est': True, 'use_aleatoric': True}),         # v2 without label pool
-    ('s2_e1', {'_start': 's2', 'use_airlight_est': True}),                     # LUCID + airlight only
+FINAL_RUNS = [
+    ('final_v2', dict(V2, _published=True)),                                          # LUCID v2
+    ('final_lucid', {'_published': True}),                                            # LUCID, no additions
+    ('final_no_aleatoric', {'_published': True, 'use_airlight_est': True, 'memory_bank_mode': 'region'}),
+    ('final_no_airlight', {'_published': True, 'memory_bank_mode': 'region', 'use_aleatoric': True}),
+    ('final_no_labelpool', {'_published': True, 'use_airlight_est': True, 'use_aleatoric': True}),
+    ('final_airlight_only', {'_published': True, 'use_airlight_est': True}),
 ]
 ENV = dict(os.environ, LUCID_PAUSE_FILE=PAUSE, HF_HUB_OFFLINE='True', MPLBACKEND='Agg', PYTHONUNBUFFERED='1',
            PYTHONPATH=os.pathsep.join(['.', 'basicsr_modified', os.environ.get('PYTHONPATH', '')]).rstrip(os.pathsep))
@@ -184,8 +185,8 @@ def write_config(platform, name, flags, iters, **logger):
     flags = dict(flags)
     if '_seed' in flags:
         opt['manual_seed'] = flags.pop('_seed')
-    if '_start' in flags:  # starting weights other than the config's S1
-        opt['path']['pretrain_network_g'] = f'./{PRISM}/{flags.pop("_start")}.pth'
+    if flags.pop('_published', False):  # start from the published PRISM model
+        opt['path']['pretrain_network_g'] = f'./{PUBLISHED}'
     opt['colabator'].update(flags)
     opt['train']['total_iter'] = iters
     opt['logger'].update(logger)
@@ -403,7 +404,7 @@ def main():
         ablation(platform, choice, RUNS)
         if platform == 'prism':  # the starting point, and PRISM's own adaptation to real haze
             evaluate('prism', f'{PRISM}/s1.pth', 'prism_s1')
-            evaluate('prism', f'{PRISM}/s2.pth', 'prism_published')
+            evaluate('prism', PUBLISHED, 'prism_published')
             compare_with_paper()
         break
     if not usable:
@@ -423,9 +424,9 @@ def main():
     if platform == 'prism':
         FADE_OK = prepare_fade()
         score_fade('corun', 'CORUN+.pth', 'corun_plus')
-        score_fade('prism', f'{PRISM}/s2.pth', 'prism_published')
-        say('FINAL SET: 6 runs from the published PRISM (S2), each trained, scored and FADE-scored')
-        ablation(platform, choice, S2_RUNS, fade=True)
+        score_fade('prism', PUBLISHED, 'prism_published')
+        say('FINAL SET: 6 runs from the published PRISM, each trained, scored and FADE-scored')
+        ablation(platform, choice, FINAL_RUNS, fade=True)
         say('final set complete, adding FADE for the earlier models')
         score_fade('prism', f'{PRISM}/s1.pth', 'prism_s1')
         score_fade('hazeflow', f'{HAZEFLOW}/published.pth', 'hazeflow_published')
