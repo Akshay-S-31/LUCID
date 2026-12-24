@@ -36,6 +36,8 @@ PRISM_IDS = {'s1': '1YU09dIpD6AWsI6r8uRn8Tdi_HZeQm6ya', 's2': '1s_233VtaVAK6spdu
 HAZEFLOW = 'pretrained_weights/hazeflow'
 HAZEFLOW_ID = '1m8OVRi-3m7-u0bGWFS5W2ZpZM06XyLJd'
 MAX_HOURS_PER_RUN = 20.0
+TRAIN_GB = 12  # free GPU memory a training run waits for
+SCORE_GB = 6  # and a scoring job
 LENGTHS = (10000, 5000)
 
 # The ablation, in order. Each row adds one modification.
@@ -93,6 +95,8 @@ def run(cmd, log, env=ENV):
     else is stopped and repeated next time. The runner then exits.
     """
     saves_itself = any(c.endswith('train.py') for c in cmd)
+    if any(c.endswith('.py') and (c.startswith('corun_colabator/') or c.startswith('scripts/')) for c in cmd):
+        wait_for_gpu(TRAIN_GB if saves_itself else SCORE_GB)
     with open(f'{OUT}/{log}', 'a') as f:
         f.write(f'\n$ {" ".join(cmd)}\n')
         f.flush()
@@ -115,6 +119,36 @@ def run(cmd, log, env=ENV):
         say('PAUSED, the GPU is free. Continue with: bash scripts/start_ablation.sh')
         sys.exit(0)
     return code
+
+
+def gpu_free_gb():
+    try:
+        out = subprocess.run(['nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits', '-i', '0'],
+                             capture_output=True, text=True, timeout=30).stdout
+        return float(out.split()[0]) / 1024
+    except Exception:
+        return None
+
+
+def wait_for_gpu(need):
+    """The GPU is shared: wait until `need` GB are free instead of crashing with out-of-memory."""
+    told = 0
+    while True:
+        free = gpu_free_gb()
+        if free is None or free >= need:
+            if told:
+                say(f'GPU free again ({free:.1f} GB), continuing')
+            return
+        if DEADLINE and time.time() > DEADLINE:
+            say('time limit reached')
+            open(PAUSE, 'w').close()
+        if osp.exists(PAUSE):
+            say('PAUSED, the GPU is free. Continue with: bash scripts/start_ablation.sh')
+            sys.exit(0)
+        if time.time() - told > 1800:
+            say(f'waiting for the GPU: {free:.1f} GB free, {need} GB needed (other users\' jobs are on it)')
+            told = time.time()
+        time.sleep(60)
 
 
 def tail(log, n=15):
@@ -376,16 +410,22 @@ def ablation(platform, choice, runs, final=False):
     say(f'PLAN: {len(runs)} runs of {iters} iterations on {platform}, about {hours:.1f} h each')
     for name, flags in runs:
         exp, log = f'v2_{platform}_{name}', f'train_{platform}_{name}.log'
-        final = f'experiments/{exp}/models/net_g_latest.pth'
+        weights = f'experiments/{exp}/models/net_g_latest.pth'
         config = write_config(platform, exp, flags, iters)
-        for attempt in range(1, 6):
-            if osp.isfile(final):
-                break
+        attempt = 0
+        while attempt < 5 and not osp.isfile(weights):
+            attempt += 1
             say(f'training {exp} (attempt {attempt})')
             if train(config, log):
-                say(f'{exp} stopped early:\n' + tail(log))
+                text = tail(log, 40)
+                if 'OutOfMemoryError' in text or 'CUDA out of memory' in text:
+                    attempt -= 1  # someone else took the GPU; not a fault of the run
+                    say(f'{exp} ran out of GPU memory (shared GPU), waiting and resuming')
+                    wait_for_gpu(TRAIN_GB)
+                else:
+                    say(f'{exp} stopped early:\n' + tail(log))
                 time.sleep(30)
-        if not osp.isfile(final):
+        if not osp.isfile(weights):
             say(f'FAILED {exp} after 5 attempts')
             continue
         if not osp.exists(f'{OUT}/finished_{exp}'):
@@ -393,10 +433,10 @@ def ablation(platform, choice, runs, final=False):
             prune(exp)
             open(f'{OUT}/finished_{exp}', 'w').close()
         if final:
-            paper_score(platform, final, exp)
-            extra_scores(platform, final, exp, flags)
+            paper_score(platform, weights, exp)
+            extra_scores(platform, weights, exp, flags)
         else:
-            evaluate(platform, final, exp)
+            evaluate(platform, weights, exp)
 
 
 def main():
