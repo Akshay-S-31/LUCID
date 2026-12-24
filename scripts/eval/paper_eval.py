@@ -101,9 +101,8 @@ def score_rtts(out_dir, device):
     import pyiqa
     try:
         from pyfade import fade
-    except ImportError:
-        print('SKIP fade: PyFADE (pip install fade-python) is not installed')
-        fade = None
+    except ImportError:  # FADE is the paper's main RTTS metric: no row without it; outputs stay for a rerun
+        sys.exit('FADE missing: PyFADE (import pyfade) is not installed in this Python')
     files = sorted(inputs(out_dir))
     row = {'n': str(len(files))}
     for key, (name, options) in RTTS_METRICS.items():
@@ -117,9 +116,8 @@ def score_rtts(out_dir, device):
         print(key, row[key], flush=True)
         del metric
         torch.cuda.empty_cache()
-    if fade is not None:
-        row['fade'] = f'{float(fade(out_dir, workers=8, progress=False).mean_score):.4f}'
-        print('fade', row['fade'], flush=True)
+    row['fade'] = f'{float(fade(out_dir, workers=8, progress=False).mean_score):.4f}'
+    print('fade', row['fade'], flush=True)
     return row
 
 
