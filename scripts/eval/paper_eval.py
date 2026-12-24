@@ -97,12 +97,35 @@ def score_paired(out_dir, gt, size):
     return row
 
 
+# PyFADE needs numpy >= 2.2, the training environment has 1.26, so FADE runs in its own Python,
+# named in this file (written once by hand, see docs). Without it, this Python is tried.
+FADE_PYTHON = 'experiments/fade_python'
+FADE_CODE = ('import sys; from pyfade import fade; '
+             'print("FADE_MEAN", float(fade(sys.argv[1], workers=8, progress=False).mean_score))')
+
+
+def fade_python():
+    return open(FADE_PYTHON).read().strip() if osp.exists(FADE_PYTHON) else sys.executable
+
+
+def fade_env():
+    return {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'PYTHONHOME')}
+
+
+def fade_mean(folder):
+    res = subprocess.run([fade_python(), '-c', FADE_CODE, folder], capture_output=True, text=True, env=fade_env())
+    found = re.search(r'FADE_MEAN ([\d.eE+-]+)', res.stdout)
+    if not found:
+        sys.exit('FADE failed:\n' + (res.stderr or res.stdout)[-800:])
+    return float(found.group(1))
+
+
 def score_rtts(out_dir, device):
     import pyiqa
-    try:
-        from pyfade import fade
-    except ImportError:  # FADE is the paper's main RTTS metric: no row without it; outputs stay for a rerun
-        sys.exit('FADE missing: PyFADE (import pyfade) is not installed in this Python')
+    # FADE is the paper's main RTTS metric: no row without it. The outputs stay, so a rerun scores them.
+    check = subprocess.run([fade_python(), '-c', 'import pyfade'], capture_output=True, text=True, env=fade_env())
+    if check.returncode:
+        sys.exit(f'FADE missing: PyFADE cannot be imported by {fade_python()} (set it in {FADE_PYTHON})')
     files = sorted(inputs(out_dir))
     row = {'n': str(len(files))}
     for key, (name, options) in RTTS_METRICS.items():
@@ -116,7 +139,7 @@ def score_rtts(out_dir, device):
         print(key, row[key], flush=True)
         del metric
         torch.cuda.empty_cache()
-    row['fade'] = f'{float(fade(out_dir, workers=8, progress=False).mean_score):.4f}'
+    row['fade'] = f'{fade_mean(out_dir):.4f}'
     print('fade', row['fade'], flush=True)
     return row
 

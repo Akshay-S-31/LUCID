@@ -310,14 +310,11 @@ def evaluate(kind, weights, name):
 
 
 def prepare_fade():
-    """Install PyFADE (pip package fade-python) without touching the installed numpy."""
-    check = [sys.executable, '-c', 'import numpy, pyfade; pyfade.fade(numpy.zeros((64, 64, 3), "uint8") + 128)']
-    if run(check, 'setup.log') == 0:
-        return True
-    import numpy
-    run([sys.executable, '-m', 'pip', 'install', 'fade-python', f'numpy=={numpy.__version__}'], 'setup.log', ONLINE)
-    if run(check, 'setup.log'):
-        say('FADE is not available, its scores will be missing:\n' + tail('setup.log', 8))
+    """PyFADE runs in its own Python (experiments/fade_python): it needs a newer numpy than training."""
+    py = open('experiments/fade_python').read().strip() if osp.exists('experiments/fade_python') else sys.executable
+    env = {k: v for k, v in ENV.items() if k not in ('PYTHONPATH', 'PYTHONHOME')}
+    if run([py, '-c', 'import numpy, pyfade; pyfade.fade(numpy.zeros((64, 64, 3), "uint8") + 128)'], 'setup.log', env):
+        say('FADE is not available yet; RTTS will be scored once experiments/fade_python names a Python with PyFADE')
         return False
     return True
 
