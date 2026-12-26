@@ -48,7 +48,8 @@ def main():
     args = ap.parse_args()
     os.chdir(ROOT)
     import lucid_stream_eval as stream
-    from lucid_nets import load_generator
+    from lucid_nets import _light_packages, load_generator
+    _light_packages()  # the full package __init__ imports the training data code, which fails here
     from corun_colabator.archs.aleatoric_head import AleatoricHead
 
     device = torch.device('cuda')
